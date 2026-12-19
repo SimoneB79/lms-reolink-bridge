@@ -11,6 +11,32 @@ v2 design:
   - single live session per camera, with keeper + duplicate detection
   - correct SlimProto state machine (STMc/STMh/STMa/STMs/STMt/STMp/STMr/STMf)
 
+v2.5 (18/12/2026 sera): keeper che non rompe il talkback.
+  La sanita' del canale si misura dal sender verso la camera (canale di ritorno
+  RTSP della sorgente camera): deve essere agganciato a un receiver del producer
+  live. Con go2rtc 1.9.14 e le Reolink la camera accetta il SETUP del canale di
+  ritorno una volta per sessione: una riapertura del canale live quando il
+  sender e' gia' agganciato lo stacca ("wrong response on SETUP") e l'audio
+  resta muto. Quindi: traccia morta -> solo avviso; nessun sender -> una
+  riapertura sola, dopo TALKBACK_PATIENCE controlli e non piu' spesso di
+  TALKBACK_REOPEN_EVERY (dopo un riavvio di go2rtc il talkback si aggancia in
+  15-20 s: la v2.4 riapriva a 15 s e lo staccava).
+  Dopo un riavvio del BRIDGE l'audio resta muto finche' non si riavvia
+  go2rtc (Frigate): e' il comportamento noto del 25/11.
+
+v2.4 (18/12/2026): annunci DENTRO il bridge + keeper onesto.
+  - POST /announce (porta API_PORT): l'annuncio viene decodificato (ffmpeg) e
+    mixato nel canale live gia' aperto; il producer su go2rtc non cambia mai
+    (prima: ogni annuncio via API go2rtc faceva due cambi di producer e il
+    talkback verso la camera crollava/ripartiva in ritardo o per niente).
+  - GET /status: stato dei player e cosa vede davvero go2rtc (diagnostica).
+  - keeper: non si fida piu' della sola connessione aperta. Legge /api/streams
+    (campo 'url' di go2rtc 1.9.x: 'source' non esiste, il vecchio controllo era
+    sempre falso) e riapre il canale se il nostro producer non c'e' piu' o se
+    manca il talkback verso la camera (connessioni zombie dopo un recreate di
+    Frigate). Il riconoscimento degli annunci fatti via go2rtc usa lo stesso
+    formato reale.
+
 v2.3 (25/11/2026): canale live robusto ai consumer bloccati (zombie): timeout
   di stallo 30 s su ogni connessione, pulizia garantita in finally (anche se
   la scrittura dell'header fallisce), iniezioni scaglionate all'avvio
@@ -38,8 +64,9 @@ Environment:
   LMS_HOST, LMS_PORT (3483), GO2RTC_BASE, DEFAULT_VOLUME, LOG_LEVEL,
   PLAYERS = "NAME:GO2RTC_STREAM:MAC:HTTP_PORT,..."
 """
-import json, os, socket, struct, subprocess, threading, time, urllib.request, logging
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import collections, json, os, socket, struct, subprocess, threading, time, urllib.request, logging
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 import array
 
 logging.basicConfig(level=os.environ.get('LOG_LEVEL', 'INFO'),
@@ -62,11 +89,25 @@ if not PLAYERS:
 CAPS = 'Model=reolink-bridge,AccuratePlayPoints=1,HasDigitalOut=1,Firmware=2.0,mp3,flc,ogg,aif,pcm'
 RATE = 48000          # bytes/s of 24kHz s16le mono
 CHUNK = 9600          # 200ms of audio
-VERSION = '2.3'
+VERSION = '2.5'
 KEEPER_POLL = 2.0     # s: quanto spesso il keeper controlla il consumer
 KEEPER_RETRY = 5.0    # s: attesa tra i tentativi di (ri)iniezione del canale
 CONN_STALL_TIMEOUT = 30.0   # s: consumer che non legge -> si chiude il canale
 KEEPER_WARN_AFTER = 5       # tentativi prima di avvisare che il canale non attacca
+TALKBACK_CHECK = float(os.environ.get('TALKBACK_CHECK', '5'))   # s tra i controlli del talkback (0 = disabilitato)
+TALKBACK_PATIENCE = int(os.environ.get('TALKBACK_PATIENCE', '12'))  # controlli senza sender prima di riaprire (12 x 5 s)
+TALKBACK_REOPEN_EVERY = float(os.environ.get('TALKBACK_REOPEN_EVERY', '300'))  # s: una riapertura forzata al massimo ogni tanto
+GO2RTC_TIMEOUT = 5.0         # s: timeout delle GET all'API go2rtc
+
+API_PORT = int(os.environ.get('API_PORT', '8190'))      # 0 = API annunci disabilitata
+API_BIND = os.environ.get('API_BIND', '0.0.0.0')
+ANNOUNCE_VOLUME = float(os.environ.get('ANNOUNCE_VOLUME', '1.0'))
+ANNOUNCE_MAX_SEC = float(os.environ.get('ANNOUNCE_MAX_SEC', '120'))
+ANNOUNCE_MAX_BYTES = 32 * 1024 * 1024
+ANNOUNCE_QUEUE_MAX = 8       # annunci in coda per camera
+ANNOUNCE_TTL = 30.0          # s: oltre, un annuncio non ancora riprodotto viene scartato
+
+PLAYERS_OBJ = {}             # CamPlayer vivi, per l'API annunci
 
 MY_IP = None
 
@@ -115,6 +156,10 @@ class CamPlayer:
         self._eof_signalled = False
         self._paused_total = 0.0    # tempo accumulato in pausa (elapsed onesto)
         self._pause_started = None
+        self._ann_lock = threading.Lock()
+        self._ann_q = collections.deque()   # (pcm, label, volume, enqueued_at)
+        self._ann_cur = None                # [pcm, label, volume, pos]
+        PLAYERS_OBJ[id(self)] = self
 
     # ---------------- slimproto client ----------------
     def connect(self):
@@ -285,6 +330,63 @@ class CamPlayer:
         self.playing = False
         self.proc = None
 
+    # ---------------- annunci (mixati nel canale live) ----------------
+    def enqueue_announce(self, pcm, label='annuncio', volume=None):
+        """Accoda un annuncio (PCM 24 kHz mono s16le). False se la coda e' piena."""
+        if len(pcm) & 1:
+            pcm = pcm[:-1]
+        if not pcm:
+            return False
+        with self._ann_lock:
+            if len(self._ann_q) >= ANNOUNCE_QUEUE_MAX:
+                return False
+            self._ann_q.append((pcm, label, ANNOUNCE_VOLUME if volume is None else volume,
+                                time.time()))
+            return True
+
+    def ann_active(self):
+        with self._ann_lock:
+            return self._ann_cur is not None or bool(self._ann_q)
+
+    def ann_take(self, n):
+        """Prossimi n byte dell'annuncio in corso (completati con silenzio).
+
+        Ritorna None se non c'e' nulla da riprodurre, altrimenti (dati, volume).
+        Il tempo passato a riprodurre l'annuncio viene conteggiato come pausa:
+        l'elapsed verso Lyrion resta onesto (la musica riprende dov'era).
+        """
+        with self._ann_lock:
+            now = time.time()
+            if self._ann_cur is None:
+                cur = None
+                while self._ann_q:
+                    pcm, label, vol, t = self._ann_q.popleft()
+                    if now - t <= ANNOUNCE_TTL:
+                        cur = [pcm, label, vol, 0]
+                        break
+                    log.info('%s: annuncio scaduto scartato (%s)', self.name, label)
+                if cur is None:
+                    return None
+                self._ann_cur = cur
+                log.info('%s: annuncio: %s (%.1f s)', self.name, label, len(cur[0]) / RATE)
+            cur = self._ann_cur
+            # ogni chunk emesso e tempo in cui la musica sta ferma
+            self._paused_total += n / RATE
+            chunk = cur[0][cur[3]:cur[3] + n]
+            cur[3] += len(chunk)
+            if cur[3] >= len(cur[0]):
+                self._ann_cur = None
+                log.info('%s: annuncio finito (%s)', self.name, cur[1])
+            return chunk + bytes(n - len(chunk)), cur[2]
+
+    def ann_abort(self):
+        """Il canale si e' chiuso a meta' annuncio: il resto e' perso (non si
+        ripete da capo al ricollegamento)."""
+        with self._ann_lock:
+            if self._ann_cur is not None:
+                log.info('%s: annuncio interrotto (%s)', self.name, self._ann_cur[1])
+                self._ann_cur = None
+
     # ---------------- hot channel ----------------
     def start_live(self):
         threading.Thread(target=self.serve_live, daemon=True).start()
@@ -318,7 +420,9 @@ class CamPlayer:
                     while True:
                         out = pending
                         pending = b''
-                        proc = player.proc
+                        ann = player.ann_take(CHUNK) if player.ann_active() else None
+                        hold = None
+                        proc = None if ann is not None else player.proc
                         # backpressure: si legge solo cio' che il canale puo'
                         # suonare (rate tempo reale). ffmpeg resta bloccato
                         # sulla pipe piena: nessuno scarto di audio.
@@ -340,6 +444,10 @@ class CamPlayer:
                                         out += apply_volume(data, player.vol)
                                         player._rx_bytes += len(data)
                                         player._last_rx = time.time()
+                        if ann is not None:
+                            # annuncio: la musica gia' letta aspetta fine annuncio
+                            hold = out
+                            out = apply_volume(ann[0], ann[1])
                         if len(out) >= CHUNK:
                             self.wfile.write(out[:CHUNK])
                             pending = out[CHUNK:]
@@ -348,10 +456,12 @@ class CamPlayer:
                                 pending = pending[-CHUNK:]
                         else:
                             self.wfile.write(out + b'\x00' * (CHUNK - len(out)))
+                        if hold is not None:
+                            pending = hold
                         self.wfile.flush()
                         # source ended (not by command): signal Lyrion once,
                         # after all pending audio has been written
-                        if (player.playing and not player.paused
+                        if (ann is None and player.playing and not player.paused
                                 and player.proc is not None and not pending
                                 and player.proc.poll() is not None):
                             player.source_finished(player.proc.returncode)
@@ -364,6 +474,7 @@ class CamPlayer:
                     except Exception:
                         pass
                     player._live_conns.discard(self.connection)
+                    player.ann_abort()
 
             def log_message(self, *a):
                 pass
@@ -383,25 +494,72 @@ class CamPlayer:
             except Exception:
                 time.sleep(0.2)
 
-    def announcement_active(self):
-        """True se un altro ffmpeg (es. annuncio TTS via API go2rtc) sta
-        usando lo stream: in quel caso non re-iniettiamo il canale, perche'
-        go2rtc Play() fermerebbe l'annuncio in corso."""
+    def go2rtc_state(self):
+        """Stato del NOSTRO stream go2rtc letto da GET /api/streams (go2rtc 1.9.x).
+
+          live     = il producer e' il nostro canale (http://<ip>:<porta>/live.wav)
+          foreign  = altri producer http(s) (annuncio via API go2rtc, ecc.); le
+                     sorgenti dello stream (rtsp:, isapi:, ...) non contano
+          talkback = l'audio del canale live arriva alla camera: esiste un sender
+                     verso la camera agganciato a un receiver del producer live.
+                     Il sender sta nella connessione RTSP della sorgente camera
+                     (user-agent go2rtc), elencata tra i producer o tra i consumer
+          stale    = c'e' un sender verso la camera ma agganciato a un'altra
+                     traccia (producer live precedente, fermo): silenzio, e una
+                     riapertura non lo ripara (la camera rifiuta un nuovo SETUP
+                     del canale di ritorno)
+          bytes    = byte spediti verso la camera (RTP continuo anche nel silenzio)
+        None se l'API non e' leggibile: nessuna decisione sui dati mancanti.
+        """
         try:
-            with urllib.request.urlopen(GO2RTC + '/api/streams', timeout=5) as r:
+            with urllib.request.urlopen(GO2RTC + '/api/streams',
+                                        timeout=GO2RTC_TIMEOUT) as r:
                 data = json.loads(r.read().decode('utf-8', 'replace'))
         except Exception:
-            return False   # API non leggibile: non bloccare il recovery
+            return None
         st = data.get('streams', data).get(self.stream) if isinstance(data, dict) else None
         if not isinstance(st, dict):
-            return False
-        for p in st.get('producers') or []:
-            if not isinstance(p, dict):
-                continue
-            src = str(p.get('source') or '')
-            if 'exec:' in src and 'live.wav' not in src:
-                return True
-        return False
+            return None
+        mine = ':%d/live.wav' % self.port
+        live, foreign = False, []
+        live_receivers, senders = set(), []
+        objs = [o for o in (st.get('producers') or []) + (st.get('consumers') or [])
+                if isinstance(o, dict)]
+        for o in objs:
+            url = o.get('url')
+            url = url if isinstance(url, str) else ''
+            if mine in url:
+                live = True
+                live_receivers.update(r.get('id') for r in o.get('receivers') or []
+                                      if isinstance(r, dict))
+            elif (url and url != 'internal'
+                  and ('://' not in url or url.lower().startswith(('http://', 'https://')))):
+                foreign.append(url)
+            if url.startswith('rtsp://') and str(o.get('user_agent') or '').lower().startswith('go2rtc'):
+                senders.extend(x for x in o.get('senders') or [] if isinstance(x, dict))
+        talkback = any(x.get('parent') in live_receivers for x in senders)
+        return {
+            'live': live,
+            'foreign': foreign,
+            'talkback': talkback,
+            'stale': bool(senders) and not talkback,
+            'bytes': sum(int(x.get('bytes') or 0) for x in senders),
+        }
+
+    def announcement_active(self):
+        """True se un altro producer (es. annuncio via API go2rtc) sta usando lo
+        stream: in quel caso non re-iniettiamo il canale, perche' go2rtc
+        Play() fermerebbe l'annuncio in corso."""
+        st = self.go2rtc_state()
+        return bool(st and st['foreign'])
+
+    def drop_live(self):
+        """Chiude le connessioni del canale: il keeper lo riapre."""
+        for c in list(self._live_conns):
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
 
     def _post_live(self):
         url = 'http://%s:%d/live.wav' % (MY_IP, self.port)
@@ -413,7 +571,11 @@ class CamPlayer:
             log.warning('%s: keeper: POST go2rtc non riuscito (%s)', self.name, e)
 
     def live_keeper(self):
-        failures = 0
+        failures = 0        # tentativi di (ri)iniezione senza aggancio
+        misses = 0          # controlli consecutivi senza sender verso la camera
+        last_check = 0.0
+        last_forced = 0.0
+        stale_warned = False
         while True:
             try:
                 if self._live_conns:
@@ -422,10 +584,39 @@ class CamPlayer:
                     if len(self._live_conns) > 1:
                         log.warning('%s: %d connessioni live (rischio sovrapposizione!)',
                                     self.name, len(self._live_conns))
+                    # Una connessione aperta non basta: l'audio arriva alla camera
+                    # solo se il suo sender e' agganciato al producer live.
+                    if TALKBACK_CHECK > 0 and time.time() - last_check >= TALKBACK_CHECK:
+                        last_check = time.time()
+                        st = self.go2rtc_state()
+                        if st is None or st['talkback']:
+                            misses = 0
+                            stale_warned = False
+                        elif st['stale']:
+                            # riaprire non serve: la camera rifiuta un nuovo SETUP
+                            misses = 0
+                            if not stale_warned:
+                                stale_warned = True
+                                log.warning("%s: talkback agganciato a una traccia ferma: "
+                                            "l'audio non arriva alla camera e riaprire il canale "
+                                            "non serve (la camera rifiuta un nuovo SETUP); "
+                                            "riavviare go2rtc (frigate)", self.name)
+                        else:
+                            # nessun sender: dopo un riavvio di go2rtc il canale di
+                            # ritorno si aggancia in 15-20 s, prima non si tocca nulla
+                            misses += 1
+                            if (misses >= TALKBACK_PATIENCE
+                                    and time.time() - last_forced >= TALKBACK_REOPEN_EVERY):
+                                last_forced = time.time()
+                                log.warning('%s: nessun sender verso la camera dopo %d '
+                                            'controlli (live=%s): riapertura del canale',
+                                            self.name, misses, st['live'])
+                                self.drop_live()
+                                misses = 0
                     time.sleep(KEEPER_POLL)
                 elif self.announcement_active():
-                    # un annuncio (altro exec ffmpeg) usa lo stream: aspetto,
-                    # perche' la re-iniezione lo interromperebbe
+                    # un annuncio (altro producer) usa lo stream: aspetto, perche'
+                    # la re-iniezione lo interromperebbe
                     time.sleep(KEEPER_POLL)
                 else:
                     failures += 1
@@ -447,6 +638,153 @@ class CamPlayer:
                 self.send_stat('STMt', self.elapsed_ms())
 
 
+def find_player(name):
+    for p in PLAYERS_OBJ.values():
+        if name.upper() in (p.name.upper(), p.stream.upper()):
+            return p
+    return None
+
+
+class AnnounceError(Exception):
+    def __init__(self, status, msg):
+        super().__init__(msg)
+        self.status = status
+
+
+def fetch_audio(url):
+    if not url.lower().startswith(('http://', 'https://')):
+        raise AnnounceError(400, 'url deve essere http(s)')
+    try:
+        req = urllib.request.Request(
+            url, headers={'User-Agent': 'lms-reolink-bridge/%s' % VERSION})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            raw = r.read(ANNOUNCE_MAX_BYTES + 1)
+    except Exception as e:
+        raise AnnounceError(502, 'download non riuscito: %s' % e)
+    if len(raw) > ANNOUNCE_MAX_BYTES:
+        raise AnnounceError(413, 'audio troppo grande (max %d MB)'
+                            % (ANNOUNCE_MAX_BYTES // (1024 * 1024)))
+    return raw
+
+
+def decode_announcement(raw):
+    """Audio qualsiasi (WAV/MP3/OGG/...) -> PCM 24 kHz mono s16le con ffmpeg."""
+    try:
+        p = subprocess.run(
+            ['ffmpeg', '-loglevel', 'error', '-i', 'pipe:0', '-vn',
+             '-ar', '24000', '-ac', '1', '-f', 's16le', 'pipe:1'],
+            input=raw, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise AnnounceError(502, 'decodifica troppo lenta')
+    if p.returncode != 0:
+        raise AnnounceError(422, 'audio non decodificabile: %s'
+                            % p.stderr.decode('utf-8', 'replace').strip()[-200:])
+    pcm = p.stdout[:int(ANNOUNCE_MAX_SEC * RATE)]
+    if not pcm:
+        raise AnnounceError(422, 'audio vuoto')
+    return pcm
+
+
+def api_status():
+    out = {}
+    for p in PLAYERS_OBJ.values():
+        with p._ann_lock:
+            active, queued = p._ann_cur is not None, len(p._ann_q)
+        out[p.name] = {
+            'stream': p.stream, 'live_conns': len(p._live_conns),
+            'playing': p.playing, 'paused': p.paused, 'volume': round(p.vol, 3),
+            'announce_active': active, 'announce_queued': queued,
+            'go2rtc': p.go2rtc_state(),
+        }
+    return {'version': VERSION, 'players': out}
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    """POST /announce?cams=CAM01,CAM02&url=<audio>  (oppure body audio)
+       GET  /status"""
+    server_version = 'lms-reolink-bridge/' + VERSION
+    timeout = 60
+
+    def _json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.split('?')[0] == '/status':
+            self._json(200, api_status())
+        else:
+            self._json(404, {'ok': False, 'error': 'not found'})
+
+    def do_POST(self):
+        path, _, qs = self.path.partition('?')
+        if path != '/announce':
+            self._json(404, {'ok': False, 'error': 'not found'})
+            return
+        q = parse_qs(qs)
+        names = [c.strip() for c in
+                 (q.get('cams') or q.get('cam') or [''])[0].split(',') if c.strip()]
+        if not names:
+            self._json(400, {'ok': False, 'error': 'cams= richiesto'})
+            return
+        volume = ANNOUNCE_VOLUME
+        if q.get('volume'):
+            try:
+                volume = float(q['volume'][0])
+            except ValueError:
+                volume = -1.0
+            if not 0.0 <= volume <= 1.5:
+                self._json(400, {'ok': False, 'error': 'volume deve essere 0..1.5'})
+                return
+        url = (q.get('url') or [''])[0].strip()
+        try:
+            if url:
+                raw = fetch_audio(url)
+            else:
+                n = int(self.headers.get('Content-Length') or 0)
+                if n > ANNOUNCE_MAX_BYTES:
+                    raise AnnounceError(413, 'audio troppo grande')
+                raw = self.rfile.read(n) if n > 0 else b''
+                if len(raw) > ANNOUNCE_MAX_BYTES:
+                    raise AnnounceError(413, 'audio troppo grande')
+                if not raw:
+                    raise AnnounceError(400, 'nessun audio: usare url= o un body audio')
+            pcm = decode_announcement(raw)
+        except AnnounceError as e:
+            self._json(e.status, {'ok': False, 'error': str(e)})
+            return
+        label = os.path.basename(urlparse(url).path) or 'body'
+        results, unknown = {}, []
+        for name in names:
+            pl = find_player(name)
+            if pl is None:
+                unknown.append(name)
+                continue
+            queued = pl.enqueue_announce(pcm, label, volume)
+            results[pl.name] = {'queued': queued, 'live': bool(pl._live_conns),
+                             'pending': len(pl._ann_q)}
+        code = 200 if results else 404
+        self._json(code, {'ok': bool(results), 'duration': round(len(pcm) / RATE, 2),
+                          'results': results, 'unknown': unknown})
+        log.info('annuncio %s (%.1f s): %s%s', label, len(pcm) / RATE,
+                 {k: v['queued'] for k, v in results.items()},
+                 ' ignoto: %s' % unknown if unknown else '')
+
+    def log_message(self, fmt, *args):
+        log.info('api: %s', fmt % args)
+
+
+def start_api(port=None):
+    srv = ThreadingHTTPServer((API_BIND, API_PORT if port is None else port), ApiHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info('API annunci su %s:%d (POST /announce, GET /status)',
+             API_BIND, srv.server_address[1])
+    return srv
+
+
 def main():
     global MY_IP
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -457,8 +795,14 @@ def main():
         s.close()
     log.info('bridge v%s: LMS=%s:%s go2rtc=%s ip=%s players=%d',
              VERSION, LMS_HOST, LMS_PORT, GO2RTC, MY_IP, len(PLAYERS))
+    if API_PORT:
+        try:
+            start_api()
+        except OSError as e:
+            log.error('API annunci non avviata sulla porta %d: %s', API_PORT, e)
     for cfg in PLAYERS:
-        threading.Thread(target=CamPlayer(*cfg).connect, daemon=True).start()
+        pl = CamPlayer(*cfg)
+        threading.Thread(target=pl.connect, daemon=True).start()
         # iniezioni scaglionate: SETUP simultanei verso piu' camere
         # vengono rifiutati dalle Reolink
         time.sleep(2.0)

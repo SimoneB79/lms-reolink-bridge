@@ -6,6 +6,7 @@ Tutto su 127.0.0.1; nessun contatto con Lyrion/go2rtc veri.
 Esecuzione: python3 -m unittest discover -s tests -v
 """
 import array
+import io
 import itertools
 import json
 import os
@@ -16,10 +17,12 @@ import sys
 import threading
 import time
 import unittest
+import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJ))
@@ -191,6 +194,9 @@ class FakeGo2rtc:
         self.stream = stream_name
         self.live_port = live_port
         self.announcement = False
+        self.live_reported = True    # False = go2rtc non elenca il nostro producer (connessione zombie)
+        self.talkback_ok = None      # None = si aggancia a ogni POST; False = mai
+        self.talkback_stale = False  # sender agganciato a una traccia morta
         self.posts = []
         self.consumer = None
         self.stall_next = False
@@ -201,12 +207,24 @@ class FakeGo2rtc:
         class H(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path.startswith('/api/streams'):
-                    producers = [{'url': 'rtsp://cam.example'}, {'url': 'internal'}]
+                    # formato reale go2rtc 1.9.x: il sender verso la camera sta nella
+                    # connessione RTSP della sorgente (producer con user-agent go2rtc)
+                    cam = {'url': 'rtsp://cam.example', 'user_agent': 'go2rtc/1.9.14',
+                           'receivers': [{'id': 1}], 'senders': []}
+                    if outer.talkback_ok:
+                        cam['senders'].append({'id': 8, 'parent': 7, 'bytes': 100})
+                    elif outer.talkback_stale:
+                        cam['senders'].append({'id': 8, 'parent': 99, 'bytes': 5})
+                    producers = [cam, {'url': 'internal'}]
+                    if outer.consumer is not None and outer.live_reported:
+                        producers.append({'url': 'http://127.0.0.1:%d/live.wav' % outer.live_port,
+                                          'receivers': [{'id': 7}]})
                     if outer.announcement:
                         producers.append(
-                            {'source': 'exec:ffmpeg -i https://example/annuncio.mp3'})
+                            {'url': 'https://example/annuncio.wav'})
+                    consumers = []
                     body = json.dumps(
-                        {'streams': {outer.stream: {'producers': producers}}}).encode()
+                        {'streams': {outer.stream: {'producers': producers, 'consumers': consumers}}}).encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/json')
                     self.send_header('Content-Length', str(len(body)))
@@ -228,6 +246,8 @@ class FakeGo2rtc:
                         outer.stall_next = False
                         outer.stalled = StalledConsumer(outer.live_port)
                     elif 'live.wav' in file:
+                        if outer.talkback_ok is None:
+                            outer.talkback_ok = True
                         outer.consumer = LiveConsumer(outer.live_port)
                         outer.consumer.start()
                     self.send_response(200)
@@ -285,6 +305,7 @@ class BridgeCase(unittest.TestCase):
     def tearDown(self):
         bridge.subprocess.Popen = self._old_popen
         bridge.MY_IP = self._old_ip
+        self.player._post_live = lambda: None   # il keeper residuo non deve piu' avvisare (log globale)
         try:
             self.player.stop_play()
         except Exception:
@@ -424,12 +445,18 @@ class TestPacing(BridgeCase):
         p = self.player
         p.handle('audg', pack_audg(65536))   # vol 1.0: i byte passano invariati
         cons = self.attach_consumer()
+        # nome univoco: il log e' globale e i keeper dei player dei test precedenti
+        # avvisano ogni 5 s (posting verso go2rtc assente); contano solo le righe
+        # di QUESTO player, altrimenti il test dipende dai tempi di esecuzione
+        p.name = 'PACING'
         with self.assertLogs('reolink-bridge', level='INFO') as lg:
             p.handle('strm', pack_strm('s',
                      request=b'GET /fast.wav?bytes=480000&pattern=ramp&delay=0.001 HTTP/1.0'))
             self.assertTrue(wait_for(lambda: 'STMs' in p.sock.events()))
             time.sleep(4.0)
-        self.assertFalse([l for l in lg.output if 'scarto' in l or 'WARNING' in l], lg.output)
+        own = [l for l in lg.output if ':PACING: ' in l]
+        self.assertTrue(own, 'nessuna riga di log del player sottoposto a test')
+        self.assertFalse([l for l in own if 'scarto' in l or 'WARNING' in l], own)
         data = cons.data
         a = array.array('h'); a.frombytes(data[:len(data) // 2 * 2])
         # salta il silenzio iniziale (avvio di ffmpeg, atteso)
@@ -481,6 +508,7 @@ class TestKeeper(unittest.TestCase):
         bridge.GO2RTC = self._old_g
         bridge.subprocess.Popen = self._old_popen
         bridge.MY_IP = self._old_ip
+        self.player._post_live = lambda: None   # il keeper residuo non deve piu' avvisare (log globale)
         try:
             self.player.stop_play()
         except Exception:
@@ -498,15 +526,28 @@ class TestKeeper(unittest.TestCase):
         c = self.fake.consumer
         return c is not None and len(c.data) > 4800
 
+    def drop_consumer_detached(self):
+        """Chiude il consumer e aspetta che la SUA connessione lasci il canale.
+        Aspettare '_live_conns' vuoto e' ambiguo: il keeper puo' averne gia'
+        aperta un'altra e il test diventava una corsa a tempo."""
+        c, self.fake.consumer = self.fake.consumer, None
+        before = set(self.player._live_conns)
+        if c:
+            c.stop_flag = True
+            try:
+                c.resp.close()
+            except Exception:
+                pass
+        self.assertTrue(wait_for(lambda: not (set(self.player._live_conns) & before), timeout=5),
+                        'la vecchia connessione e\' ancora aperta')
+
     def test_stalled_consumer_is_dropped_and_relinked(self):
         bridge.CONN_STALL_TIMEOUT = 3.0
         try:
             p = self.player
             self.assertTrue(wait_for(lambda: p._live_conns, timeout=10))
-            self.fake.drop_consumer()
-            self.assertTrue(wait_for(lambda: not p._live_conns, timeout=5))
-            self.fake.consumer = None
-            self.fake.stall_next = True
+            self.fake.stall_next = True   # prima: il prossimo POST deve dare il consumer bloccato
+            self.drop_consumer_detached()
             # consumer collegato ma che non legge: dopo il timeout di stallo il
             # canale si chiude e il keeper ricollega un consumer vero
             self.assertTrue(wait_for(self._real_consumer_attached, timeout=25),
@@ -519,21 +560,19 @@ class TestKeeper(unittest.TestCase):
     def test_rst_consumer_is_discarded_and_relinked(self):
         p = self.player
         self.assertTrue(wait_for(lambda: p._live_conns, timeout=10))
-        self.fake.drop_consumer()
-        self.assertTrue(wait_for(lambda: not p._live_conns, timeout=5))
-        self.fake.consumer = None
-        self.fake.rst_next = True
+        self.fake.rst_next = True      # prima: il prossimo POST deve dare il consumer RST
+        self.drop_consumer_detached()
         # il consumer muore con RST proprio sulla write dell'header: la
         # connessione va scartata (finally) e il keeper ricollega
-        self.assertTrue(wait_for(self._real_consumer_attached, timeout=15),
+        # il keeper riprova ogni 5 s e qui servono due tentativi (RST, poi buono)
+        self.assertTrue(wait_for(self._real_consumer_attached, timeout=25),
                         'canale non ricollegato dopo RST sull\'header')
 
     def test_recovery_after_consumer_drop(self):
         p = self.player
         self.assertTrue(wait_for(lambda: p._live_conns, timeout=10), 'consumer non collegato')
         t0 = time.time()
-        self.fake.drop_consumer()
-        self.assertTrue(wait_for(lambda: not p._live_conns, timeout=5), 'consumer ancora attivo')
+        self.drop_consumer_detached()
         self.assertTrue(wait_for(lambda: self.fake.post_after(t0) is not None, timeout=12),
                         'nessuna re-iniezione')
         dt = self.fake.post_after(t0) - t0
@@ -543,9 +582,8 @@ class TestKeeper(unittest.TestCase):
     def test_keeper_waits_for_announcement(self):
         p = self.player
         self.assertTrue(wait_for(lambda: p._live_conns, timeout=10))
-        self.fake.drop_consumer()
-        self.assertTrue(wait_for(lambda: not p._live_conns, timeout=5))
-        self.fake.announcement = True
+        self.fake.announcement = True   # prima: il keeper non deve re-iniettare
+        self.drop_consumer_detached()
         t0 = time.time()
         time.sleep(7)   # piu' di KEEPER_RETRY+KEEPER_POLL: non deve postare
         self.assertIsNone(self.fake.post_after(t0), 'il keeper ha interrotto un annuncio!')
@@ -555,6 +593,56 @@ class TestKeeper(unittest.TestCase):
                         're-iniezione mancante dopo la fine annuncio')
         self.assertTrue(wait_for(lambda: p._live_conns, timeout=12), 'consumer non ricollegato')
 
+    def test_keeper_reopens_when_no_sender_to_camera(self):
+        """Nessun sender verso la camera (canale di ritorno mai agganciato):
+        dopo TALKBACK_PATIENCE controlli il keeper riapre il canale."""
+        bridge.TALKBACK_CHECK, bridge.KEEPER_POLL, bridge.TALKBACK_PATIENCE = 0.3, 0.2, 3
+        try:
+            p = self.player
+            self.fake.talkback_ok = False
+            self.assertTrue(wait_for(lambda: p._live_conns, timeout=10))
+            n0 = len(self.fake.posts)
+            self.assertTrue(wait_for(lambda: len(self.fake.posts) > n0, timeout=8),
+                            'nessuna riapertura')
+            self.assertTrue(wait_for(lambda: p._live_conns, timeout=10), 'canale non riagganciato')
+        finally:
+            bridge.TALKBACK_CHECK, bridge.KEEPER_POLL, bridge.TALKBACK_PATIENCE = 5.0, 2.0, 12
+            self.fake.talkback_ok = None
+
+    def test_keeper_is_patient_while_talkback_attaches(self):
+        """Dopo un riavvio di go2rtc il talkback si aggancia in 15-20 s: finche'
+        manca un sender il keeper non deve riaprire (la v2.4 lo faceva a 15 s
+        e staccava il talkback appena agganciato)."""
+        bridge.TALKBACK_CHECK, bridge.KEEPER_POLL, bridge.TALKBACK_PATIENCE = 0.3, 0.2, 30
+        try:
+            p = self.player
+            self.fake.talkback_ok = False
+            self.assertTrue(wait_for(lambda: p._live_conns, timeout=10))
+            n0 = len(self.fake.posts)
+            time.sleep(2.5)          # 8 controlli senza sender: meno della pazienza
+            self.assertEqual(len(self.fake.posts), n0, 'riapertura troppo fretolosa')
+            self.assertTrue(p._live_conns)
+        finally:
+            bridge.TALKBACK_CHECK, bridge.KEEPER_POLL, bridge.TALKBACK_PATIENCE = 5.0, 2.0, 12
+            self.fake.talkback_ok = None
+
+    def test_keeper_does_not_reopen_on_stale_binding(self):
+        """Sender agganciato a una traccia ferma: riaprire non serve (la camera
+        rifiuta un nuovo SETUP), il keeper avvisa e lascia stare il canale."""
+        bridge.TALKBACK_CHECK, bridge.KEEPER_POLL, bridge.TALKBACK_PATIENCE = 0.3, 0.2, 3
+        try:
+            p = self.player
+            self.fake.talkback_stale = True
+            with self.assertLogs('reolink-bridge', level='WARNING') as lg:
+                self.assertTrue(wait_for(lambda: p._live_conns, timeout=10))
+                n0 = len(self.fake.posts)
+                time.sleep(3)
+            self.assertEqual(len(self.fake.posts), n0, 'riapertura su traccia morta')
+            self.assertTrue(p._live_conns, 'canale chiuso su traccia morta')
+            self.assertTrue(any('traccia ferma' in l for l in lg.output), lg.output)
+        finally:
+            bridge.TALKBACK_CHECK, bridge.KEEPER_POLL, bridge.TALKBACK_PATIENCE = 5.0, 2.0, 12
+            self.fake.talkback_stale = False
 
 class TestRobustness(BridgeCase):
     def test_odd_chunk_keeps_alignment(self):
@@ -577,6 +665,288 @@ class TestRobustness(BridgeCase):
             threading.excepthook = old_hook
         self.assertEqual(errs, [], 'eccezione non gestita in un thread: %s' % errs)
         self.assertTrue(any('keeper' in line for line in lg.output), lg.output)
+
+
+
+class TestGo2rtcState(unittest.TestCase):
+    """Stato letto dal formato reale di go2rtc 1.9.14 (dump del 18/12/2026)."""
+
+    def setUp(self):
+        self.p = bridge.CamPlayer('CAM01', 'CAM01', '02:00:00:0d:01:01', 8101)
+        cam = 'rtsp://u:p@192.168.0.20:554/Preview_01_main'
+        # connessione RTSP della sorgente camera: receiver video/audio + sender
+        # del canale di ritorno, agganciato al receiver 102 del producer live
+        self.cam_src = {'url': cam, 'user_agent': 'go2rtc/1.9.14',
+                        'receivers': [{'id': 101, 'codec': {'codec_name': 'h264'}}],
+                        'senders': [{'id': 93, 'parent': 102, 'bytes': 1379520}]}
+        self.live = {'url': 'http://172.30.0.22:8101/live.wav',
+                     'receivers': [{'id': 102, 'codec': {'codec_name': 'pcm_mulaw'}}]}
+        self.frigate = {'url': None, 'user_agent': 'FFmpeg Frigate/0.18.4',
+                        'senders': [{'id': 54, 'parent': 101, 'bytes': 139087958}]}
+        self.body = {'streams': {'CAM01': {'producers': [self.cam_src, {'url': 'internal'}, self.live],
+                                           'consumers': [self.frigate]}}}
+        self.HEALTHY = {'live': True, 'foreign': [], 'talkback': True, 'stale': False,
+                        'bytes': 1379520}
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                b = json.dumps(outer.body).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = HTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self._old_g = bridge.GO2RTC
+        bridge.GO2RTC = 'http://127.0.0.1:%d' % self.srv.server_address[1]
+
+    def tearDown(self):
+        bridge.GO2RTC = self._old_g
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_healthy(self):
+        self.assertEqual(self.p.go2rtc_state(), self.HEALTHY)
+        self.assertFalse(self.p.announcement_active())
+
+    def test_stale_sender_under_the_camera_consumer(self):
+        """Stato delle 17:42 del 18/12: il sender sta in un consumer rtsp con
+        user-agent go2rtc ed e' agganciato a una traccia di un producer fermo."""
+        self.cam_src['senders'] = []
+        self.live['receivers'][0]['id'] = 157
+        self.body['streams']['CAM01']['consumers'].append(
+            {'url': 'rtsp://u:p@192.168.0.20:554/Preview_01_main', 'user_agent': 'go2rtc/1.9.14',
+             'senders': [{'id': 191, 'parent': 151, 'bytes': 84}]})
+        st = self.p.go2rtc_state()
+        self.assertEqual((st['live'], st['talkback'], st['stale'], st['bytes']), (True, False, True, 84))
+        self.assertFalse(self.p.announcement_active())
+
+    def test_announcement_made_through_go2rtc(self):
+        self.body['streams']['CAM01']['producers'][-1] = {
+            'url': 'http://192.168.0.10:8088/annuncio.wav'}
+        st = self.p.go2rtc_state()
+        self.assertEqual((st['live'], st['talkback']), (False, False))
+        self.assertEqual(len(st['foreign']), 1)
+        self.assertTrue(self.p.announcement_active())
+
+    def test_no_sender_to_camera(self):
+        self.cam_src['senders'] = []
+        st = self.p.go2rtc_state()
+        self.assertEqual((st['live'], st['talkback'], st['stale']), (True, False, False))
+
+    def test_frigate_senders_are_not_toward_the_camera(self):
+        """I sender di Frigate non contano: non vanno verso la camera."""
+        self.cam_src['senders'] = []
+        self.cam_src['user_agent'] = ''
+        st = self.p.go2rtc_state()
+        self.assertEqual((st['talkback'], st['stale'], st['bytes']), (False, False, 0))
+
+    def test_unreadable_api_is_none(self):
+        bridge.GO2RTC = 'http://127.0.0.1:9'
+        self.assertIsNone(self.p.go2rtc_state())
+        self.assertFalse(self.p.announcement_active())
+
+
+class TestAnnouncements(unittest.TestCase):
+    """Annunci mixati nel canale live (v2.4, 18/12/2026)."""
+
+    def setUp(self):
+        bridge.PLAYERS_OBJ.clear()     # l'API deve vedere solo il player di questo test
+        self.port = next(PORTS)
+        self.player = bridge.CamPlayer('CAMT', 'testdst', '02:00:00:0d:09:09', self.port)
+        self.player.sock = FakeSock()
+        self._old_popen = bridge.subprocess.Popen
+        bridge.subprocess.Popen = FakePopen
+        self._old_ip = bridge.MY_IP
+        bridge.MY_IP = '127.0.0.1'
+        self._old_bind = bridge.API_BIND
+        bridge.API_BIND = '127.0.0.1'
+        self.player.start_live()
+        time.sleep(0.3)
+        self.cons = LiveConsumer(self.port)
+        self.cons.start()
+        time.sleep(0.15)
+        self.api = None
+
+    def tearDown(self):
+        bridge.PLAYERS_OBJ.clear()
+        bridge.subprocess.Popen = self._old_popen
+        bridge.MY_IP = self._old_ip
+        bridge.API_BIND = self._old_bind
+        if self.api:
+            self.api.shutdown()
+            self.api.server_close()
+        try:
+            self.player.stop_play()
+        except Exception:
+            pass
+
+    @staticmethod
+    def tone(sec, amp=1000):
+        """PCM 24 kHz: tono quadro a ampiezza amp."""
+        return array.array('h', [amp, -amp] * int(sec * 12000)).tobytes()
+
+    @staticmethod
+    def wav(sec, amp=1000, rate=24000):
+        """WAV con lo stesso tono: senza ricampionamento i valori restano esatti."""
+        b = io.BytesIO()
+        with wave.open(b, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(TestAnnouncements.tone(sec, amp))
+        return b.getvalue()
+
+    def mark(self):
+        """Offset pari nel flusso ricevuto dal consumer (allineato ai campioni)."""
+        return len(self.cons.data) - len(self.cons.data) % 2
+
+    def segment(self, since):
+        seg = self.cons.data[since:]
+        a = array.array('h')
+        a.frombytes(seg[:len(seg) // 2 * 2])
+        return a
+
+    def start_api(self):
+        self.api = bridge.start_api(port=0)
+        return 'http://127.0.0.1:%d' % self.api.server_address[1]
+
+    def post(self, base, qs='', data=None, headers=None):
+        req = Request(base + '/announce' + qs, data=data, method='POST',
+                      headers=headers or {})
+        try:
+            with urlopen(req, timeout=20) as r:
+                return r.status, json.loads(r.read().decode())
+        except HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def test_announcement_on_idle_channel_then_silence(self):
+        p = self.player
+        since = self.mark()
+        self.assertTrue(p.enqueue_announce(self.tone(0.1), 'test'))
+        self.assertTrue(wait_for(lambda: len(self.cons.data) > since + 9600 * 4))
+        self.assertEqual(set(abs(s) for s in self.segment(since)), {0, 1000})
+        self.assertEqual(sum(1 for s in self.segment(since) if abs(s) == 1000), 2400)
+        time.sleep(0.8)
+        self.assertEqual(set(self.segment(since)[-4800:]), {0}, 'canale non tornato silenzioso')
+        self.assertFalse(p.ann_active())
+
+    def test_announcement_overrides_music_and_resumes(self):
+        p = self.player
+        p.handle('strm', pack_strm('s', request=b'GET /s.wav?bytes=480000&delay=0.05 HTTP/1.0'))
+        self.assertTrue(wait_for(lambda: 'STMs' in p.sock.events()), 'STMs non arrivato')
+        self.assertTrue(wait_for(lambda: max(self.segment(0)[-4800:]) > 9000), 'musica non partita')
+        since = self.mark()
+        self.assertTrue(p.enqueue_announce(self.tone(0.6), 'test'))     # 3 chunk esatti
+        e1, w1 = p.elapsed_ms(), time.time()
+        self.assertTrue(wait_for(lambda: len(self.cons.data) > since + 9600 * 8, timeout=8))
+        amp = [abs(s) for s in self.segment(since)]
+        self.assertIn(1000, amp, 'annuncio non riprodotto')
+        i = amp.index(1000)
+        self.assertEqual(set(amp[i:i + 14400]), {1000}, 'annuncio non continuo')
+        self.assertGreater(max(amp[i + 14400:i + 24000], default=0), 9000,
+                           'musica non ripresa dopo l\'annuncio')
+        e2, w2 = p.elapsed_ms(), time.time()
+        self.assertLessEqual(e2 - e1, (w2 - w1) * 1000 - 500,
+                             'elapsed non tiene conto del tempo dell\'annuncio')
+        self.assertTrue(p.playing and not p.paused)
+
+    def test_queue_full_and_expired(self):
+        """Coda piena, scadenza e tempo conteggiato: su un player senza canale
+        (nessun thread), cosi' l'annuncio non viene preso subito dal canale live."""
+        p = bridge.CamPlayer('CAMQ', 'testdstq', '02:00:00:0d:09:10', next(PORTS))
+        qmax, ttl = bridge.ANNOUNCE_QUEUE_MAX, bridge.ANNOUNCE_TTL
+        try:
+            bridge.ANNOUNCE_QUEUE_MAX = 1
+            self.assertTrue(p.enqueue_announce(self.tone(0.1), 'a'))
+            self.assertFalse(p.enqueue_announce(self.tone(0.1), 'b'), 'coda piena accettata')
+            chunk, vol = p.ann_take(9600)          # 0.1 s di tono + 0.1 s di silenzio
+            self.assertEqual((len(chunk), vol), (9600, bridge.ANNOUNCE_VOLUME))
+            self.assertEqual(sum(1 for i in range(0, 9600, 2)
+                                 if chunk[i] or chunk[i + 1]), 2400)
+            self.assertFalse(p.ann_active())
+            self.assertAlmostEqual(p._paused_total, 0.2, places=3,
+                                   msg="tempo dell'ultimo chunk non contato")
+            bridge.ANNOUNCE_TTL = 0.2
+            self.assertTrue(p.enqueue_announce(self.tone(0.1), 'scaduto'))
+            time.sleep(0.4)
+            self.assertIsNone(p.ann_take(9600), 'annuncio scaduto non scartato')
+            self.assertFalse(p.ann_active())
+            self.assertAlmostEqual(p._paused_total, 0.2, places=3)
+        finally:
+            bridge.ANNOUNCE_QUEUE_MAX, bridge.ANNOUNCE_TTL = qmax, ttl
+
+    def test_api_body_status_and_volume(self):
+        p = self.player
+        base = self.start_api()
+        bridge.subprocess.Popen = REAL_POPEN      # serve il vero ffmpeg per la decodifica
+        try:
+            since = self.mark()
+            code, out = self.post(base, '?cams=camt&volume=0.5', data=self.wav(0.1),
+                                  headers={'Content-Type': 'audio/wav'})
+            self.assertEqual(code, 200, out)
+            self.assertTrue(out['ok'], out)
+            self.assertEqual(out['results']['CAMT']['queued'], True, out)
+            self.assertEqual(out['results']['CAMT']['live'], True, out)
+            self.assertAlmostEqual(out['duration'], 0.1, places=2)
+            self.assertTrue(wait_for(lambda: len(self.cons.data) > since + 9600 * 4))
+            self.assertEqual(set(abs(s) for s in self.segment(since)), {0, 500}, 'volume annunci')
+            self.assertEqual(sum(1 for s in self.segment(since) if abs(s) == 500), 2400)
+            with urlopen(base + '/status', timeout=10) as r:
+                st = json.loads(r.read().decode())
+            self.assertEqual(st['version'], bridge.VERSION)
+            self.assertEqual(st['players']['CAMT']['announce_active'], False)
+            self.assertEqual(st['players']['CAMT']['announce_queued'], 0)
+        finally:
+            bridge.subprocess.Popen = FakePopen
+
+    def test_api_url_download(self):
+        base = self.start_api()
+        data = self.wav(0.1)
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = HTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        bridge.subprocess.Popen = REAL_POPEN
+        try:
+            since = self.mark()
+            code, out = self.post(base, '?cams=CAMT&url=http://127.0.0.1:%d/annuncio-123.wav'
+                                  % srv.server_address[1])
+            self.assertEqual(code, 200, out)
+            self.assertTrue(wait_for(lambda: len(self.cons.data) > since + 9600 * 4))
+            self.assertEqual(set(abs(s) for s in self.segment(since)), {0, 1000})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            bridge.subprocess.Popen = FakePopen
+
+    def test_api_errors(self):
+        base = self.start_api()
+        bridge.subprocess.Popen = REAL_POPEN
+        try:
+            self.assertEqual(self.post(base)[0], 400)                      # nessuna camera
+            self.assertEqual(self.post(base, '?cams=NOPE', data=self.wav(0.05))[0], 404)
+            self.assertEqual(self.post(base, '?cams=CAMT')[0], 400)        # nessun audio
+            self.assertEqual(self.post(base, '?cams=CAMT&url=ftp://x/a.wav')[0], 400)
+            self.assertEqual(self.post(base, '?cams=CAMT&url=http://127.0.0.1:9/a.wav')[0], 502)
+            self.assertEqual(self.post(base, '?cams=CAMT', data=b'non e\' audio')[0], 422)
+            self.assertEqual(self.post(base, '?cams=CAMT&volume=7', data=self.wav(0.05))[0], 400)
+        finally:
+            bridge.subprocess.Popen = FakePopen
 
 
 if __name__ == '__main__':
